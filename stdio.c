@@ -496,7 +496,7 @@ char* __unsigned_integer_to_string(unsigned int value, int base, int uppercase)
 		digits = "0123456789ABCDEF";
 	}
 
-	char* ptr = &buf + 59;
+	char* ptr = buf + 59;
 	*ptr = '\0';
 
 	do
@@ -516,7 +516,7 @@ char* __integer_to_string(int value)
 
 	char* digits = "0123456789abcdef";
 
-	char* ptr = &buf + 59;
+	char* ptr = buf + 59;
 	*ptr = '\0';
 
 	do
