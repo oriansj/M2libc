@@ -39,26 +39,55 @@ FILE* stdout;
 FILE* stderr;
 FILE* __list;
 
+/* Configure the buffer before the first I/O operation. Only buffers
+ * allocated here belong to the stream. */
+int setvbuf(FILE* stream, char* buffer, int mode, size_t size)
+{
+	if(mode == _IONBF)
+	{
+		buffer = NULL;
+		size = 1;
+	}
+	else if((mode != _IOFBF) && (mode != _IOLBF)) return -1;
+	if((size == 0) || (size > 2147483647)) return -1;
+
+	int owned = (NULL == buffer);
+	if(owned)
+	{
+		buffer = malloc(size);
+		if(NULL == buffer) return -1;
+	}
+	if(stream->owns_buffer) free(stream->buffer);
+	stream->buffer = buffer;
+	stream->owns_buffer = owned;
+	stream->capacity = size;
+	stream->buffering = mode;
+	return 0;
+}
+
+void setbuf(FILE* stream, char* buffer)
+{
+	if(NULL == buffer) setvbuf(stream, NULL, _IONBF, 0);
+	else setvbuf(stream, buffer, _IOFBF, BUFSIZ);
+}
+
 void __init_io()
 {
 	__list = NULL;
 	stdin = calloc(1, sizeof(FILE));
 	stdin->fd = STDIN_FILENO;
 	stdin->bufmode = O_RDONLY;
-	stdin->buflen = 1;
-	stdin->buffer = calloc(2, sizeof(char));
+	setbuf(stdin, NULL);
 
 	stdout = calloc(1, sizeof(FILE));
 	stdout->fd = STDOUT_FILENO;
 	stdout->bufmode = O_WRONLY;
-	stdout->buflen = 512;
-	stdout->buffer = calloc(514, sizeof(char));
+	setvbuf(stdout, NULL, _IOLBF, 512);
 
 	stderr = calloc(1, sizeof(FILE));
 	stderr->fd = STDERR_FILENO;
 	stderr->bufmode = O_WRONLY;
-	stderr->buflen = 512;
-	stderr->buffer = calloc(514, sizeof(char));
+	setvbuf(stderr, NULL, _IOLBF, 512);
 }
 
 
@@ -72,49 +101,39 @@ void __kill_io()
 /* Standard C functions */
 /* Getting */
 int read(int fd, char* buf, unsigned count);
-int fgetc(FILE* f)
+size_t fread(void* buffer, size_t size, size_t count, FILE* stream)
 {
-	/* Only read on read buffers */
-	if(O_WRONLY == f->bufmode) return EOF;
+	if(0 == size || 0 == count) return 0;
+	if(O_WRONLY == stream->bufmode) return 0;
 
-	/* Deal with stdin */
-	if(STDIN_FILENO == f->fd)
+	size_t n = size * count;
+	if(n / size != count) return 0;
+	char* p = buffer;
+	size_t i = 0;
+	while(i < n)
 	{
-		f->bufpos = 0;
-		int r = read(f->fd, f->buffer, 1);
-
-		/* Catch special case of STDIN gets nothing (AN EOF) */
-		if(0 == r) return EOF;
+		if(stream->bufpos == stream->buflen)
+		{
+			int len = stream->capacity;
+			/* Do not read ahead into the next line. */
+			if(stream->buffering == _IOLBF) len = 1;
+			len = read(stream->fd, stream->buffer, len);
+			if(len <= 0) break;
+			stream->bufpos = 0;
+			stream->buflen = len;
+		}
+		p[i] = stream->buffer[stream->bufpos];
+		stream->bufpos = stream->bufpos + 1;
+		i = i + 1;
 	}
-
-	/* Catch EOF */
-	if(f->buflen <= f->bufpos) return EOF;
-
-	/* Deal with standard case */
-	int ret = f->buffer[f->bufpos];
-	f->bufpos = f->bufpos + 1;
-
-	/* Ensure 0xFF doesn't return EOF */
-	return (ret & 0xFF);
+	return i / size;
 }
 
-size_t fread( void* buffer, size_t size, size_t count, FILE* stream )
+int fgetc(FILE* f)
 {
-	if(0 == size) return 0;
-	if(0 == count) return 0;
-
-	long n = size * count;
-	char* p = buffer;
-	long i;
-	unsigned c;
-	for(i = 0; i < n; i = i + 1)
-	{
-		c = fgetc(stream);
-		if(EOF == c) return (i/size);
-		p[i] = c;
-	}
-
-	return (i/size);
+	char c;
+	if(1 != fread(&c, 1, 1, f)) return EOF;
+	return c & 0xFF;
 }
 
 int getchar()
@@ -158,8 +177,8 @@ void fputc(char s, FILE* f)
 	f->bufpos = f->bufpos + 1;
 
 	/* Flush if full or '\n' */
-	if(f->bufpos == f->buflen) fflush(f);
-	else if(('\n' == s) && (2 >= f->fd)) fflush(f);
+	if(f->bufpos == f->capacity) fflush(f);
+	else if(('\n' == s) && (_IOLBF == f->buffering)) fflush(f);
 }
 
 size_t fwrite(void const* buffer, size_t size, size_t count, FILE* stream )
@@ -207,118 +226,37 @@ int puts(char const* str)
 int lseek(int fd, int offset, int whence);
 int close(int fd);
 /* File management */
-FILE* fopen(char const* filename, char const* mode)
+FILE* fdopen(int fd, char const* mode)
 {
-	int f;
-	int size;
-
-	if('w' == mode[0]) f = open(filename, O_WRONLY|O_CREAT|O_TRUNC, 00600);
-	else if('a' == mode[0]) f = open(filename, O_WRONLY|O_CREAT|O_APPEND, 00600);
-	else f = open(filename, 0, 0); /* Everything else is a read */
-
-	/* Negative numbers are error codes */
-	if(0 > f)
-	{
-		return 0;
-	}
-
+	if(fd < 0) return NULL;
 	FILE* fi = calloc(1, sizeof(FILE));
-	if(NULL == fi)
+	if(NULL == fi) return NULL;
+	if(setvbuf(fi, NULL, _IOFBF, BUFSIZ) != 0)
 	{
-		close(f);
-		return 0;
+		free(fi);
+		return NULL;
 	}
 
-	if('w' == mode[0] || 'a' == mode[0])
-	{
-		/* Buffer as much as possible */
-		fi->buffer = malloc(BUFSIZ * sizeof(char));
-		if(NULL == fi->buffer)
-		{
-			close(f);
-			free(fi);
-			return 0;
-		}
-		fi->buflen = BUFSIZ;
-		fi->bufmode = O_WRONLY;
-	}
-	else
-	{
-		/* Get enough buffer to read it all */
-		size = lseek(f, 0, SEEK_END);
-		if(size < 0)
-		{
-			close(f);
-			free(fi);
-			return 0;
-		}
-		fi->buffer = malloc((size + 1) * sizeof(char));
-		if(NULL == fi->buffer)
-		{
-			close(f);
-			free(fi);
-			return 0;
-		}
-		fi->buflen = size;
-		fi->bufmode = O_RDONLY;
-
-		/* Now read it all */
-		lseek(f, 0, SEEK_SET);
-		read(f, fi->buffer, size);
-	}
+	fi->fd = fd;
+	if('w' == mode[0] || 'a' == mode[0]) fi->bufmode = O_WRONLY;
+	else fi->bufmode = O_RDONLY;
 
 	fi->next = __list;
 	if(NULL != __list) __list->prev = fi;
 	__list = fi;
-	fi->fd = f;
 	return fi;
 }
 
-FILE* fdopen(int fd, char* mode)
+FILE* fopen(char const* filename, char const* mode)
 {
-	FILE* fi = calloc(1, sizeof(FILE));
-	if(NULL == fi) return 0;
-	int size;
+	int f;
+	if('w' == mode[0]) f = open(filename, O_WRONLY|O_CREAT|O_TRUNC, 00600);
+	else if('a' == mode[0]) f = open(filename, O_WRONLY|O_CREAT|O_APPEND, 00600);
+	else f = open(filename, 0, 0); /* Everything else is a read */
+	if(f < 0) return NULL;
 
-	if('w' == mode[0])
-	{
-		/* Buffer as much as possible */
-		fi->buffer = malloc(BUFSIZ * sizeof(char));
-		if(NULL == fi->buffer)
-		{
-			free(fi);
-			return 0;
-		}
-		fi->buflen = BUFSIZ;
-		fi->bufmode = O_WRONLY;
-	}
-	else
-	{
-		/* Get enough buffer to read it all */
-		size = lseek(fd, 0, SEEK_END);
-		if(size < 0)
-		{
-			free(fi);
-			return 0;
-		}
-		fi->buffer = malloc((size + 1) * sizeof(char));
-		if(NULL == fi->buffer)
-		{
-			free(fi);
-			return 0;
-		}
-		fi->buflen = size;
-		fi->bufmode = O_RDONLY;
-
-		/* Now read it all */
-		lseek(fd, 0, SEEK_SET);
-		read(fd, fi->buffer, size);
-	}
-
-	fi->next = __list;
-	if(NULL != __list) __list->prev = fi;
-	__list = fi;
-	fi->fd = fd;
+	FILE* fi = fdopen(f, mode);
+	if(NULL == fi) close(f);
 	return fi;
 }
 
@@ -361,8 +299,6 @@ int fflush(FILE* stream)
 	/* The actual flushing */
 	int error = write(stream->fd, stream->buffer, stream->bufpos);
 
-	/* Keep track of position */
-	stream->file_pos = stream->file_pos + stream->bufpos;
 	stream->bufpos = 0;
 
 	return error;
@@ -391,7 +327,7 @@ int fclose(FILE* stream)
 	if (__list == stream) __list = __list->next;
 
 	/* Free up the buffer and struct used for FILE */
-	free(stream->buffer);
+	if(stream->owns_buffer) free(stream->buffer);
 	free(stream);
 
 	/* Do the actual closing */
@@ -431,52 +367,42 @@ int ungetc(int ch, FILE* stream)
 
 long ftell(FILE* stream)
 {
-	/* Deal with STDIN, STDOUT and STDERR */
-	/* No ftell for you */
-	if(2 >= stream->fd) return 0;
-
-	/* Deal with buffered output */
-	if(O_WRONLY == stream->bufmode) return stream->file_pos + stream->bufpos;
-
-	/* Deal with read */
-	return stream->bufpos;
+	long pos = lseek(stream->fd, 0, SEEK_CUR);
+	if(pos < 0) return -1;
+	if(O_WRONLY == stream->bufmode) return pos + stream->bufpos;
+	return pos - (stream->buflen - stream->bufpos);
 }
 
 
 int fseek(FILE* f, long offset, int whence)
 {
-	/* Deal with STDIN, STDOUT and STDERR */
-	/* No seek and destroy missions */
-	if(2 >= f->fd) return 0;
-
-	/* Deal with ugly case */
+	if((whence != SEEK_SET) && (whence != SEEK_CUR) && (whence != SEEK_END)) return -1;
 	if(O_WRONLY == f->bufmode)
 	{
-		fflush(f);
-		return lseek(f->fd, offset, whence);
-	}
-
-	/* Deal with read mode */
-	int pos;
-
-	if(SEEK_SET == whence)
-	{
-		pos = offset;
+		int status = fflush(f);
+		if(status < 0) return -1;
 	}
 	else if(SEEK_CUR == whence)
 	{
-		pos = f->bufpos + offset;
+		/* The descriptor has already advanced past the unread bytes.
+		 * For a negative offset, adding the logical position avoids
+		 * underflow when subtracting the read-ahead from LONG_MIN. */
+		if(offset < 0)
+		{
+			long here = ftell(f);
+			if(here < 0) return -1;
+			offset = here + offset;
+			whence = SEEK_SET;
+		}
+		else offset = offset - (f->buflen - f->bufpos);
 	}
-	else if(SEEK_END == whence)
-	{
-		pos = f->buflen + offset;
-	}
-	else return -1;
 
+	/* Pass SEEK_END directly to the kernel. Only discard buffered
+	 * input after the descriptor has reached the requested position. */
+	int pos = lseek(f->fd, offset, whence);
 	if(pos < 0) return -1;
-	if(pos > f->buflen) return -1;
-
-	f->bufpos = pos;
+	f->bufpos = 0;
+	f->buflen = 0;
 	return pos;
 }
 
