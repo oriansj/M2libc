@@ -18,6 +18,10 @@
 #ifndef _STDIO_H
 #define _STDIO_H
 
+#define _IOFBF 0
+#define _IOLBF 1
+#define _IONBF 2
+
 #ifdef __M2__
 
 /* Actual format of FILE */
@@ -26,8 +30,10 @@ struct __IO_FILE
 	int fd;
 	int bufmode; /* O_RDONLY = 0, O_WRONLY = 1 */
 	int bufpos;
-	int file_pos;
-	int buflen;
+	int buflen; /* valid input bytes */
+	int capacity;
+	int buffering;
+	int owns_buffer;
 	char* buffer;
 	struct __IO_FILE* next;
 	struct __IO_FILE* prev;
@@ -90,6 +96,9 @@ extern size_t fwrite(void const* buffer, size_t size, size_t count, FILE* stream
 
 /* File management */
 extern FILE* fopen(char const* filename, char const* mode);
+extern FILE* fdopen(int fd, char const* mode);
+extern int setvbuf(FILE* stream, char* buffer, int mode, size_t size);
+extern void setbuf(FILE* stream, char* buffer);
 extern int fclose(FILE* stream);
 extern int fflush(FILE* stream);
 
