@@ -144,7 +144,7 @@ int write(int fd, char* buf, unsigned count)
 	    "ecall");
 }
 
-int llseek(int fd, int offset_high, int offset_low, int result, int whence)
+int llseek(int fd, int offset_high, int offset_low, int* result, int whence)
 {
 	asm("rd_a0 rs1_fp !-4 lw"
 	    "rd_a1 rs1_fp !-8 lw"
@@ -157,12 +157,26 @@ int llseek(int fd, int offset_high, int offset_low, int result, int whence)
 
 int lseek(int fd, int offset, int whence)
 {
-	int result;
-	if(llseek(fd, offset >> 32, offset, &result, whence))
+	/* _llseek writes a 64-bit result, even on a 32-bit target. */
+	int result[2];
+	int high = 0;
+	if(offset < 0) high = -1;
+
+	/* A relative seek can succeed in the kernel but overflow our int.
+	 * Save the old position so we can undo such a seek. */
+	int old[2];
+	int relative = (whence == 2) || ((whence == 1) && (offset != 0));
+	if(relative)
 	{
+		if(llseek(fd, 0, 0, old, 1)) return -1;
+	}
+	if(llseek(fd, high, offset, result, whence)) return -1;
+	if((result[1] != 0) || (result[0] < 0))
+	{
+		if(relative) llseek(fd, old[1], old[0], result, 0);
 		return -1;
 	}
-	return result;
+	return result[0];
 }
 
 int close(int fd)
